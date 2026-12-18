@@ -9,6 +9,7 @@ import { logRpcFailure, rpcFailureDescription } from '../../rpcErrors'
 import { ACCESS_LEVEL_NAMES } from './accessNames'
 import type { AuditFilter } from './auditFilter'
 import { AuditLog } from './AuditLog'
+import { WorkspaceOpenLog } from './WorkspaceOpenLog'
 import type { AuditSettings } from './auditSettings'
 
 type AdminAuditPanelProps = {
@@ -138,9 +139,8 @@ const accessHelp = ({ chosen, effective, max }: AuditSettings['adminWorkspaceAcc
 const accessRank = (level: AdminWorkspaceAccess) => ADMIN_WORKSPACE_ACCESS_LEVELS.indexOf(level)
 
 /**
- * The admin Audit tab: what the deployment-wide admin audit log holds for the last week, the log
- * itself, filtered and a page at a time, and the settings that bound admin access to workspaces and
- * users' accounts, and the log's retention.
+ * The admin Audit tab: admin activity, ordinary workspace opens, and the settings that bound
+ * inspection access and audit retention.
  */
 export const AdminAuditPanel = ({ admin, settings, onSettingsChanged, filter, onFilterChange }: AdminAuditPanelProps) => {
   const toasts = useKumoToastManager()
@@ -277,6 +277,8 @@ export const AdminAuditPanel = ({ admin, settings, onSettingsChanged, filter, on
           />
         </section>
       </section>
+
+      <WorkspaceOpenLog key={retention.effective} admin={admin} className={CARD} />
 
       <div className={CARD}>
         <h2 className="text-lg font-semibold text-kumo-strong mb-4">{ACCESS_LABEL}</h2>

@@ -646,6 +646,20 @@ owner, or the user whose account was inspected) in a column of its own. It filte
 admin, action, kind, workspace and target user. Its access setting offers Off and Metadata, and
 says what Metadata withholds of a workspace and of a user's account.
 
+### Workspace opens
+
+The **Workspace opens** section of the Audit tab is separate from the admin inspection log.
+A successful ordinary `AuthenticatedApi.openWorkspace()` call records `workspace.opened` with the
+server timestamp, authenticated actor's canonical ID, and workspace ID. That means the user
+acquired a workspace capability, not that a page or gadget rendered. Reconnects or another
+successful open call by the same user can produce another row. Failed opens, internal workspace
+creation opens, and admin inspections do not add rows to this log.
+
+The record is written before the capability is returned. If it cannot be written, the open
+fails. Only deployment admins can list these records, through `AdminApi.listWorkspaceOpenAudit()`
+or the Audit tab. Listing hides and prunes expired opens using the committed admin audit
+retention period. The log does not keep share keys, URLs, titles, or workspace contents.
+
 ## Error codes
 
 Expected refusals carry a code from `ADMIN_ACCESS_ERROR_CODES` (read with
