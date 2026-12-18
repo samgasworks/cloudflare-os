@@ -314,18 +314,12 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
     return resolveUiFeatureFlags(this.env, this.#userId.name!);
   }
 
-  async #openWorkspaceInternal(id: string, shareKey?: string,
-                            configureObservers?: RpcStub<ObserverConfigCallback>)
+  async #openWorkspaceInternal(id: DurableObjectId, shareKey?: string,
+                               configureObservers?: RpcStub<ObserverConfigCallback>)
       : Promise<NativeRpcStub<Overseer>> {
     let userId = this.#userId.toString();
     let profileId = this.#userId.name!;
-    let overseerId;
-    try {
-      overseerId = this.overseers.idFromString(id);
-    } catch {
-      throw createOpenWorkspaceError(OPEN_WORKSPACE_ERROR_CODES.workspaceNotFound);
-    }
-    let overseer = this.overseers.get(overseerId);
+    let overseer = this.overseers.get(id);
 
     // HACK: Detect loss of the connection to the DO by:
     // - Pass a callback to overseer.open() which it should call when the session is disposed.
@@ -359,7 +353,7 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
       // (refreshAffectedCollaboratorListings), but that push is best-effort. Only catches entries
       // they click; others stay frozen at revocation, as a disconnected collaborator gets no pushes.
       if (getOpenWorkspaceErrorCode(err) === OPEN_WORKSPACE_ERROR_CODES.workspaceAccessDenied) {
-        await this.#user.forgetSharedWorkspace(id);
+        await this.#user.forgetSharedWorkspace(id.toString());
       }
       throw err;
     }
@@ -370,13 +364,32 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
   async openWorkspace(id: string, shareKey?: string,
                       configureObservers?: RpcStub<ObserverConfigCallback>)
       : Promise<RpcStub<Overseer>> {
+    let overseerId;
+    try {
+      overseerId = this.overseers.idFromString(id);
+    } catch {
+      throw createOpenWorkspaceError(OPEN_WORKSPACE_ERROR_CODES.workspaceNotFound);
+    }
+
+    let session = await this.#openWorkspaceInternal(overseerId, shareKey, configureObservers);
+    try {
+      // The Overseer has already authorized the open and created its session. Audit in this
+      // wrapper so internal opens do not count and observer verification has no extra await.
+      await this.ctx.exports.AdminAuditDurableObject.getByName("").appendWorkspaceOpen({
+        at: new Date(), actor: this.#userId.name!, workspaceId: overseerId.toString(),
+      });
+    } catch (error) {
+      session[Symbol.dispose]();
+      throw error;
+    }
     // @ts-expect-error Cap'n Web RPC stubs and native RPC stubs are compatible but the type
     //     system doesn't know this.
-    return this.#openWorkspaceInternal(id, shareKey, configureObservers);
+    return session;
   }
 
   async newWorkspace(): Promise<RpcStub<Overseer>> {
-    let id = this.overseers.newUniqueId().toString();
+    let overseerId = this.overseers.newUniqueId();
+    let id = overseerId.toString();
     await this.#user.newWorkspace(id, "Untitled Workspace");
     recordAnalytics(this.ctx, this.env, {
       event_name: "gadget_created",
@@ -384,11 +397,9 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
       gadget_id: id,
       source: "blank",
     });
-    let result = await this.openWorkspace(id);
-    if (!result) {
-      throw new Error("Open failed despite newly-created workspace?");
-    }
-    return result;
+    // @ts-expect-error Cap'n Web RPC stubs and native RPC stubs are compatible but the type
+    //     system doesn't know this.
+    return this.#openWorkspaceInternal(overseerId);
   }
 
   async listWorkspaces(): Promise<WorkspaceMetadataWithTimestamps[]> {
@@ -552,13 +563,14 @@ class AuthenticatedApiImpl extends RpcTarget implements AuthenticatedApi {
     if (!kvRecord) throw new Error("Blueprint not found.");
 
     // 2. Create new Overseer DO (same as newWorkspace()).
-    let id = this.overseers.newUniqueId().toString();
+    let overseerId = this.overseers.newUniqueId();
+    let id = overseerId.toString();
     await this.#user.newWorkspace(id, kvRecord.metadata.title);
-    let overseerResult = await this.#openWorkspaceInternal(id);
+    let overseerResult = await this.#openWorkspaceInternal(overseerId);
 
     // 3. Initialize from the blueprint's code. The Overseer reads it for itself, as the version
     //    this metadata describes, so that it is the code the bindings assigned below belong to.
-    let overseerDo = this.overseers.get(this.overseers.idFromString(id));
+    let overseerDo = this.overseers.get(overseerId);
     await overseerDo.initializeFromBlueprint(blueprintId, kvRecord.metadata,
         deploymentOutputForBlueprint(await readAdminConfig(this.env), blueprintId,
             sanitizeBlueprintOutput(kvRecord.metadata.output)));

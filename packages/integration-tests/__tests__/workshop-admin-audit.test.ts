@@ -11,7 +11,7 @@ import {
   type Harness,
 } from "../src/harness.js";
 import { NetworkInterceptor } from "../src/network-interceptor.js";
-import { connect, nextUsernames, signUp } from "../src/rpc-client.js";
+import { connect, logIn, nextUsernames, signUp, waitFor } from "../src/rpc-client.js";
 
 // A second deployment admin, so that the statistics can be checked across two.
 const AUDITOR_USERNAME = "auditor";
@@ -96,6 +96,77 @@ function tinyPng(): Uint8Array {
   png.set([8, 6, 0, 0, 0], 24);
   return png;
 }
+
+it("audits authorized ordinary workspace acquisitions, not failed, creation, or admin opens",
+    async () => {
+  using stack = new DisposableStack();
+  const [ownerName, guestName] = nextUsernames("auditowner", "auditguest");
+  const owner = stack.use(await signUp(stack.use(connect(harness.url)), ownerName, "Private Owner"));
+  const guest = stack.use(await signUp(stack.use(connect(harness.url)), guestName, "Private Guest"));
+  expect(await guest.getAdminApi()).toBeNull();
+
+  const before = await admin.listWorkspaceOpenAudit();
+  const workspace = stack.use(await owner.newWorkspace());
+  await workspace.setTitle("Private workspace title");
+  const { id } = await workspace.getMetadata();
+  const { key } = await workspace.createShareLink("workspace", "Private share note");
+
+  const document = await waitFor("bundled document blueprint", async () =>
+    (await owner.listOutputFormats()).find(format => format.output.id === "document") ?? null);
+  const fromBlueprint = stack.use(await owner.newWorkspaceFromBlueprint(document.blueprintId, {}));
+  const { id: deleted } = await fromBlueprint.getMetadata();
+  await fromBlueprint.deleteSelf();
+
+  const view = stack.use(await admin.inspectWorkspace(id, REASON));
+  await view.describe();
+  await expect(guest.openWorkspace(id)).rejects.toThrow("You don't have access to this workspace.");
+  await expect(owner.openWorkspace("malformed")).rejects.toThrow("Workspace not found.");
+  await expect(owner.openWorkspace(deleted)).rejects.toThrow("Workspace not found.");
+  expect(await admin.listWorkspaceOpenAudit()).toEqual(before);
+
+  const ownerSession = stack.use(await owner.openWorkspace(id));
+  const ownerRecord = { event: "workspace.opened", at: expect.any(Date), actor: ownerName,
+    workspaceId: id };
+  expect((await admin.listWorkspaceOpenAudit({ limit: 1 })).records).toEqual([ownerRecord]);
+  expect((await ownerSession.getMetadata()).id).toBe(id);
+  {
+    using guestSession = await guest.openWorkspace(id, key);
+    expect((await guestSession.getMetadata()).id).toBe(id);
+  }
+  const reconnected = stack.use(await logIn(stack.use(connect(harness.url)), guestName));
+  using reopened = await reconnected.openWorkspace(id);
+  expect((await reopened.getMetadata()).id).toBe(id);
+  const guestRecord = { ...ownerRecord, actor: guestName };
+  expect((await admin.listWorkspaceOpenAudit({ limit: 4 })).records).toEqual([
+    guestRecord, guestRecord, ownerRecord, ...before.records.slice(0, 1),
+  ]);
+});
+
+it("refuses a workspace acquisition if its audit record cannot be written", async () => {
+  using publicApi = connect(harness.url);
+  const [ownerName] = nextUsernames("auditunavailable");
+  using owner = await signUp(publicApi, ownerName);
+  using created = await owner.newWorkspace();
+  const { id } = await created.getMetadata();
+  const before = await admin.listWorkspaceOpenAudit();
+  const storage = await harness.server.getWorker("workshop-backend")
+      .getDurableObjectStorage("AdminAuditDurableObject", { name: "" });
+  try {
+    await storage.exec(`CREATE TRIGGER workspace_open_audit_unavailable
+        BEFORE INSERT ON workspace_open_audit
+        BEGIN SELECT RAISE(ABORT, 'workspace open audit unavailable'); END`);
+    await expect(owner.openWorkspace(id)).rejects.toThrow();
+  } finally {
+    await storage.exec("DROP TRIGGER IF EXISTS workspace_open_audit_unavailable");
+  }
+  expect(await admin.listWorkspaceOpenAudit()).toEqual(before);
+  // The failed acquisition must not abort the authenticated connection.
+  using opened = await owner.openWorkspace(id);
+  expect((await opened.getMetadata()).id).toBe(id);
+  expect((await admin.listWorkspaceOpenAudit({ limit: 1 })).records).toEqual([
+    { event: "workspace.opened", at: expect.any(Date), actor: ownerName, workspaceId: id },
+  ]);
+});
 
 it("records every setting change, before it takes effect", async () => {
   const settings = await admin.getSettings();

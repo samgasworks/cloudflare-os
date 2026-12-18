@@ -635,8 +635,8 @@ export const createGatekeeperError = gatekeeperErrors.create;
 export const getGatekeeperErrorCode = gatekeeperErrors.getCode;
 
 /**
- * Stable error codes attached to expected refusals of AdminApi.inspectWorkspace() and
- * AdminApi.inspectUser(), and of AdminWorkspaceView and AdminUserView calls.
+ * Stable error codes attached to expected refusals of AdminApi.inspectWorkspace(),
+ * AdminApi.inspectUser(), AdminApi.listWorkspaceOpenAudit(), and calls on admin views.
  */
 export const ADMIN_ACCESS_ERROR_CODES = {
   workspaceNotFound: "ADMIN_WORKSPACE_NOT_FOUND",
@@ -1298,10 +1298,10 @@ export interface AuthenticatedApi extends RpcTarget {
 
   /**
    * Returns a capability for managing and investigating the deployment as an admin, or null when
-   * the caller is not one. The access check happens here, once, for every AdminApi method but
-   * inspection: AdminApi.inspectWorkspace(), AdminApi.inspectUser() and each call on the view
-   * either mints check again (see AdminWorkspaceView and AdminUserView). Every audit record the
-   * capability makes is labelled with an AdminVia derived from the client's User-Agent.
+   * the caller is not one. AdminApi.inspectWorkspace(), AdminApi.inspectUser(), each call on the
+   * views they mint, and AdminApi.listWorkspaceOpenAudit() also check admin status at call time.
+   * Every audit record the capability makes is labelled with an AdminVia derived from the
+   * client's User-Agent.
    * (Authentication config — sign-in providers, password login — is intentionally not managed
    * here; it stays env-var driven.)
    *
@@ -1698,8 +1698,7 @@ export type DeploymentUpdateStatus = {
  */
 export type AdminVia = "api" | "cli";
 
-/** How many records one page of an admin listing (AdminApi.listUsers(), listWorkspaces(),
- * listAdminAudit()) holds when the caller gives no `limit`. */
+/** How many records one page of an admin listing holds when the caller gives no `limit`. */
 export const ADMIN_LIST_DEFAULT_LIMIT = 50;
 
 /** The most records one page of an admin listing may hold. */
@@ -2095,6 +2094,26 @@ export type AdminAuditPage = {
   nextCursor?: string;
 };
 
+/**
+ * An authorized acquisition of a workspace session through AuthenticatedApi.openWorkspace().
+ * Each successful explicit open, including a reconnect, is recorded; it does not mean a UI
+ * rendered. Creation and admin inspection are not workspace opens.
+ */
+export type WorkspaceOpenAuditRecord = {
+  event: "workspace.opened";
+  at: Date;
+  /** The authenticated user's canonical account id. */
+  actor: string;
+  workspaceId: string;
+};
+
+/** One page of ordinary workspace opens, newest first. */
+export type WorkspaceOpenAuditPage = {
+  records: WorkspaceOpenAuditRecord[];
+  /** Pass as `cursor` for the next page; absent once there is none. */
+  nextCursor?: string;
+};
+
 /** The longest window AdminApi.getAdminAuditStats() reports on, in days. */
 export const MAX_ADMIN_AUDIT_STATS_DAYS = 366;
 
@@ -2126,12 +2145,11 @@ export type AdminAuditStats = {
 
 /**
  * Capability for managing and investigating the deployment, obtained via
- * AuthenticatedApi.getAdminApi() (which is null for non-admins). The access check happens when the
- * capability is minted, so these methods don't re-check, with one exception: inspectWorkspace()
- * and inspectUser() re-check, and so does every call on the view either mints (AdminWorkspaceView,
- * AdminUserView), since a view is the one thing an admin holds that reads users' data. Covers
- * branding, agent instructions, which gatekeeper connectors/resources are offered, the models an
- * AI Gateway deployment provides, the user and workspace directory, and admin access to
+ * AuthenticatedApi.getAdminApi() (which is null for non-admins). Admin status is checked when the
+ * capability is minted and checked again by inspectWorkspace(), inspectUser(), calls on the views
+ * they mint, and listWorkspaceOpenAudit(). Covers branding, agent instructions, which gatekeeper
+ * connectors/resources are offered, the models an AI Gateway deployment provides, the user and
+ * workspace directory, and admin access to
  * workspaces and to users' accounts — NOT authentication config (that's env-var driven). Each
  * setter throws on invalid input, and records the change it makes in the deployment's audit log
  * before making it (see AdminSettingRecord).
@@ -2528,6 +2546,14 @@ export interface AdminApi {
    * malformed `cursor`.
    */
   listAdminAudit(options?: AdminAuditQuery): Promise<AdminAuditPage>;
+
+  /**
+   * One page of authorized ordinary workspace opens, separate from the admin audit log.
+   * Records use the admin audit retention period. Rejects a caller who is no longer an admin,
+   * a limit outside 1 to ADMIN_LIST_MAX_LIMIT, or a malformed cursor.
+   */
+  listWorkspaceOpenAudit(options?: { cursor?: string; limit?: number })
+      : Promise<WorkspaceOpenAuditPage>;
 
   /** Counts from the admin audit log over the last `days` UTC days, today included (7 by
    * default). Throws unless `days` is a whole number from 1 to MAX_ADMIN_AUDIT_STATS_DAYS. */
