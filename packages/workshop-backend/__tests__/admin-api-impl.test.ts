@@ -613,12 +613,20 @@ describe("AdminApiImpl directory listings", () => {
       expect(await rejection(api.listUsers({ limit }))).toBeInstanceOf(TypeError);
       expect(await rejection(api.listWorkspaces({ limit }))).toBeInstanceOf(TypeError);
       expect(await rejection(api.listAdminAudit({ limit }))).toBeInstanceOf(TypeError);
+      expect(await rejection(api.listWorkspaceOpenAudit({ limit }))).toBeInstanceOf(TypeError);
     }
     expect(calls).toEqual([]);
   });
 });
 
 describe("AdminApiImpl audit log", () => {
+  it("rechecks admin status rather than trusting a previously minted workspace audit capability",
+      async () => {
+    const { mint } = deployment({ vars: { ADMINS: [] } });
+    const error = await rejection(mint().listWorkspaceOpenAudit());
+    expect(getAdminAccessErrorCode(error)).toBe(ADMIN_ACCESS_ERROR_CODES.notAdmin);
+  });
+
   it("forwards a listing's filters, with the retention the environment holds up", async () => {
     const page = { records: [] };
     const { mint, callsTo } = deployment({

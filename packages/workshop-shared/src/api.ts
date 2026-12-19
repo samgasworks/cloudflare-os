@@ -935,9 +935,9 @@ export const createSnapshotSharingError = snapshotSharingErrors.create;
 export const getSnapshotSharingErrorCode = snapshotSharingErrors.getCode;
 
 /**
- * Stable error codes attached to expected refusals of AdminApi.inspectWorkspace() and
- * AdminApi.inspectUser(), and of AdminWorkspaceView and AdminUserView calls, and of
- * AdminApi.writeWorkspace(). `contentOff` is also what the grant methods and a request for content
+ * Stable error codes attached to expected refusals of AdminApi.inspectWorkspace(),
+ * AdminApi.inspectUser(), AdminApi.writeWorkspace(), AdminApi.listWorkspaceOpenAudit(), and
+ * calls on admin views. `contentOff` is also what the grant methods and a request for content
  * access are refused with while the level in force is below "content".
  */
 export const ADMIN_ACCESS_ERROR_CODES = {
@@ -1883,12 +1883,11 @@ export interface AuthenticatedApi extends RpcTarget {
 
   /**
    * Returns a capability for managing and investigating the deployment as an admin, or null when
-   * the caller is not one. The access check happens here, once, for every AdminApi method but
-   * inspection: AdminApi.inspectWorkspace(), AdminApi.inspectUser() and each call on the view
-   * either mints check again (see AdminWorkspaceView and AdminUserView). Every audit record the
-   * capability makes is labelled with an AdminVia derived from the client's User-Agent ("api" or
-   * "cli"; "gatekeeper" is never derived from a client). (Authentication config — sign-in
-   * providers, password login — is intentionally not managed here; it stays env-var driven.)
+   * the caller is not one. Methods that re-check admin status at call time include the
+   * inspections, calls on their views, and AdminApi.listWorkspaceOpenAudit(). Every audit record
+   * the capability makes is labelled with an AdminVia derived from the client's User-Agent
+   * ("api" or "cli"; "gatekeeper" is never derived from a client). (Authentication config —
+   * sign-in providers, password login — is intentionally not managed here; it stays env-var driven.)
    *
    * @nullWhen the caller is not a deployment admin; amIAdmin() says whether it is
    */
@@ -2327,8 +2326,7 @@ export type AdminAgentOrigin = {
   workspaceId: string;
 };
 
-/** How many records one page of an admin listing (AdminApi.listUsers(), listWorkspaces(),
- * listAdminAudit()) holds when the caller gives no `limit`. */
+/** How many records one page of an admin listing holds when the caller gives no `limit`. */
 export const ADMIN_LIST_DEFAULT_LIMIT = 50;
 
 /** The most records one page of an admin listing may hold. */
@@ -2801,6 +2799,27 @@ export type AdminAuditQuery = {
 export type AdminAuditPage = {
   /** The page's records, newest first. */
   records: AdminAuditRecord[];
+  /** Pass as `cursor` for the next page; absent once there is none. */
+  nextCursor?: string;
+};
+
+/**
+ * An authorized acquisition of a workspace session through AuthenticatedApi.openWorkspace().
+ * Each successful explicit open, including by workspace URL id or on reconnect, is recorded; it
+ * does not mean a UI rendered. Creation, single-gadget opens, and admin inspection are not
+ * workspace opens.
+ */
+export type WorkspaceOpenAuditRecord = {
+  event: "workspace.opened";
+  at: Date;
+  /** The authenticated user's canonical account id. */
+  actor: string;
+  workspaceId: string;
+};
+
+/** One page of ordinary workspace opens, newest first. */
+export type WorkspaceOpenAuditPage = {
+  records: WorkspaceOpenAuditRecord[];
   /** Pass as `cursor` for the next page; absent once there is none. */
   nextCursor?: string;
 };
@@ -3475,15 +3494,14 @@ export type AdminFeedbackReportPage = {
 
 /**
  * Capability for managing and investigating the deployment, obtained via
- * AuthenticatedApi.getAdminApi() (which is null for non-admins). The access check happens when the
- * capability is minted, so these methods don't re-check, with two exceptions. inspectWorkspace()
- * and inspectUser() re-check, and so does every call on the view either mints
- * (AdminWorkspaceView, AdminUserView), since a view is what an admin holds that reads users'
- * data. writeWorkspace() re-checks too, since it changes a user's workspace. Covers branding,
- * agent instructions, which gatekeeper connectors/resources are offered, the models an AI Gateway
- * deployment provides, the user and workspace directory, admin access to workspaces and to users'
- * accounts, and admin writes to workspaces — NOT authentication config (that's env-var driven). Each setter throws on invalid
- * input, and records the change it makes in the deployment's audit log before making it (see
+ * AuthenticatedApi.getAdminApi() (which is null for non-admins). Admin status is checked when the
+ * capability is minted and checked again by inspectWorkspace(), inspectUser(), calls on the views
+ * they mint, listWorkspaceOpenAudit(), writeWorkspace(), the content access methods, and the
+ * feedback report methods. Covers branding, agent instructions, which gatekeeper
+ * connectors/resources are offered, the models an AI Gateway deployment provides, the user and
+ * workspace directory, admin access to workspaces and to users' accounts, admin writes to
+ * workspaces, and feedback reports — NOT authentication config (that's env-var driven).
+ * Each setting change is recorded in the deployment's audit log before it takes effect (see
  * AdminSettingRecord).
  */
 export interface AdminApi {
@@ -3890,6 +3908,14 @@ export interface AdminApi {
    * filter over 1000 characters, and a malformed `cursor`.
    */
   listAdminAudit(options?: AdminAuditQuery): Promise<AdminAuditPage>;
+
+  /**
+   * One page of authorized ordinary workspace opens, separate from the admin audit log.
+   * Records use the admin audit retention period. Rejects a caller who is no longer an admin,
+   * a limit outside 1 to ADMIN_LIST_MAX_LIMIT, or a malformed cursor.
+   */
+  listWorkspaceOpenAudit(options?: { cursor?: string; limit?: number })
+      : Promise<WorkspaceOpenAuditPage>;
 
   /** Counts from the admin audit log over the last `days` UTC days, today included (7 by
    * default). Throws unless `days` is a whole number from 1 to MAX_ADMIN_AUDIT_STATS_DAYS. */

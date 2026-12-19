@@ -2,11 +2,12 @@ import {
   MAX_ADMIN_AUDIT_ARG_LENGTH,
   type AdminAccessExposure, type AdminAccessRecord, type AdminAuditPage, type AdminAuditQuery,
   type AdminAuditRecord, type AdminAuditStats, type AdminAuditStatsQuery, type AdminGrantRecord,
-  type AdminWriteRecord,
+  type AdminWriteRecord, type WorkspaceOpenAuditPage, type WorkspaceOpenAuditRecord,
 } from "@gadgets/workshop-shared/api";
 import { DurableObject } from "cloudflare:workers";
 import {
-  adminAuditStatsDays, adminListLimit, auditOwnerId, cutAdminAuditText, minAdminAuditRetentionDays,
+  adminAuditStatsDays, adminListLimit, assertDeploymentAdmin, auditOwnerId, cutAdminAuditText,
+  minAdminAuditRetentionDays,
 } from "./admin-access.js";
 import { utcDayKey } from "./ai-gateway-billing/limits/config.js";
 import { createWorkshopLogger } from "./observability";
@@ -59,10 +60,10 @@ type AuditRow = {
 };
 
 /**
- * The deployment-wide admin audit log behind AdminApi.listAdminAudit() and getAdminAuditStats():
- * one row per AdminAuditRecord. An AdminAccessRecord is appended by the inspected workspace's
- * Overseer, once its call has read what it answers with and before that answer leaves, or by
- * AdminApiImpl before it refuses an open that never reached the workspace. An
+ * The deployment-wide audit storage. The admin log behind AdminApi.listAdminAudit() and
+ * getAdminAuditStats() has one row per AdminAuditRecord. An AdminAccessRecord is appended by the
+ * inspected workspace's Overseer once its call has read what it answers with, before that answer
+ * leaves, or by AdminApiImpl before it refuses an open that never reached the workspace. An
  * AdminUserAccessRecord is appended the same way, by the inspected account's Durable Object or by
  * AdminApiImpl. An AdminSettingRecord is appended by AdminSettings before its change takes effect.
  * An AdminWriteRecord is appended by the workspace before the write takes effect. An
@@ -71,6 +72,7 @@ type AuditRow = {
  * Always addressed as getByName(""). Callers pass the retention they read for the call; whatever
  * they pass, a record is kept at least minAdminAuditRetentionDays() days. Each method given one
  * first deletes up to 1000 rows older than it, and never lists or counts one.
+ * Ordinary opens are stored separately so they do not change admin audit records or statistics.
  *
  * Schema (the integration suite installs a trigger on the table by this name). Each field of a
  * record is stored once: kind, at (epoch ms), admin and, for access, a write or a grant step on a
@@ -146,6 +148,14 @@ export class AdminAuditDurableObject extends DurableObject<Cloudflare.Env> {
     // query that repeats the expression exactly, so list() filters on this same METHOD.
     sql.exec(`CREATE INDEX IF NOT EXISTS admin_audit_method ON admin_audit (${METHOD}, seq)`);
     sql.exec(`CREATE INDEX IF NOT EXISTS admin_audit_target ON admin_audit (${TARGET}, seq)`);
+
+    sql.exec(`CREATE TABLE IF NOT EXISTS workspace_open_audit (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      at INTEGER NOT NULL,
+      actor TEXT NOT NULL,
+      workspace_id TEXT NOT NULL
+    ) STRICT`);
+    sql.exec("CREATE INDEX IF NOT EXISTS workspace_open_audit_at ON workspace_open_audit (at)");
   }
 
   /** Store one record. Throws when it cannot be stored, which fails the call or change it records.
@@ -158,7 +168,7 @@ export class AdminAuditDurableObject extends DurableObject<Cloudflare.Env> {
    * AdminUserAccessRecord's userId is kept as auditOwnerId() gives it too. Throws (TypeError) for
    * an AdminAccessRecord whose `exposed` is neither "metadata" nor "content". */
   append(record: AdminAuditRecord, retentionDays?: number): void {
-    if (retentionDays !== undefined) this.#prune(retentionDays);
+    if (retentionDays !== undefined) this.#prune("admin_audit", retentionDays);
     // Each field is stored once, in its column or in the JSON, never both: a title stored twice let
     // an over-long one overflow the row (the platform caps one at 8 MiB) and fail every append.
     let workspaceId: string | null = null;
@@ -211,7 +221,7 @@ export class AdminAuditDurableObject extends DurableObject<Cloudflare.Env> {
   list(query: Omit<AdminAuditQuery, "limit" | "pending"> & { limit: number; requestIds?: string[] },
        retentionDays: number): AdminAuditPage {
     let limit = adminListLimit(query.limit);
-    let cutoff = this.#prune(retentionDays);
+    let cutoff = this.#prune("admin_audit", retentionDays);
     for (let filter of [query.admin, query.workspace, query.owner]) {
       if (filter !== undefined && filter.length > MAX_FILTER_LENGTH) {
         throw new TypeError(`Audit filters must be at most ${MAX_FILTER_LENGTH} characters.`);
@@ -258,10 +268,8 @@ export class AdminAuditDurableObject extends DurableObject<Cloudflare.Env> {
       params.push(since);
     }
     if (query.cursor !== undefined) {
-      let before = /^[0-9]+$/.test(query.cursor) ? Number(query.cursor) : NaN;
-      if (!Number.isSafeInteger(before)) throw new TypeError("Invalid cursor.");
       where.push("seq < ?");
-      params.push(before);
+      params.push(auditCursor(query.cursor));
     }
 
     let rows = this.ctx.storage.sql.exec<AuditRow>(
@@ -273,12 +281,47 @@ export class AdminAuditDurableObject extends DurableObject<Cloudflare.Env> {
     return page;
   }
 
+  /** Write an acquisition before the authenticated RPC returns its workspace session. The
+   * listing prunes under committed retention; opening a workspace does not read admin settings. */
+  appendWorkspaceOpen(record: Omit<WorkspaceOpenAuditRecord, "event">): void {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO workspace_open_audit (at, actor, workspace_id) VALUES (?, ?, ?)",
+      record.at.getTime(), record.actor, record.workspaceId);
+  }
+
+  listWorkspaceOpen(adminId: string, query: { cursor?: string; limit: number },
+                    retentionDays: number): WorkspaceOpenAuditPage {
+    // The API session can be on a different Worker version than this object. Check both
+    // environments, including here before reading or pruning any records.
+    assertDeploymentAdmin(this.env, adminId);
+    let limit = adminListLimit(query.limit);
+    let before = query.cursor === undefined ? undefined : auditCursor(query.cursor);
+    let cutoff = this.#prune("workspace_open_audit", retentionDays);
+    let params = before === undefined ? [cutoff, limit + 1] : [cutoff, before, limit + 1];
+    let rows = this.ctx.storage.sql.exec<{
+      seq: number; at: number; actor: string; workspace_id: string;
+    }>(
+      `SELECT seq, at, actor, workspace_id FROM workspace_open_audit
+       WHERE at >= ?${before === undefined ? "" : " AND seq < ?"} ORDER BY seq DESC LIMIT ?`,
+      ...params).toArray();
+    let hasMore = rows.length > limit;
+    if (hasMore) rows.pop();
+    let page: WorkspaceOpenAuditPage = {
+      records: rows.map(row => ({
+        event: "workspace.opened", at: new Date(row.at), actor: row.actor,
+        workspaceId: row.workspace_id,
+      })),
+    };
+    if (hasMore) page.nextCursor = String(rows[limit - 1].seq);
+    return page;
+  }
+
   /** The counts getAdminAuditStats() reports for the last `days` UTC days of this object's clock.
    * The content reads are the access records whose `exposed` is "content". */
   stats(query: Pick<AdminAuditStatsQuery, "kind"> & { days: number }, retentionDays: number)
       : AdminAuditStats {
     let days = adminAuditStatsDays(query.days);
-    let cutoff = this.#prune(retentionDays);
+    let cutoff = this.#prune("admin_audit", retentionDays);
     let now = new Date();
     let start = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) -
         (days - 1) * DAY_MS;
@@ -326,21 +369,27 @@ export class AdminAuditDurableObject extends DurableObject<Cloudflare.Env> {
 
   // Delete up to PRUNE_BATCH rows older than the retention and return the cutoff every read
   // filters on, so a row past it is never listed or counted even before it is deleted. The batch is
-  // chosen in `at` order, which the admin_audit_at index (holding each row's seq) answers without
+  // chosen in `at` order, which the table's at index (holding each row's seq) answers without
   // reading the table: ordered by seq it would scan every row on each call while none has expired,
   // the usual case. Rows are appended in about time order, so either order deletes the oldest.
-  #prune(retentionDays: number): number {
+  #prune(table: "admin_audit" | "workspace_open_audit", retentionDays: number): number {
     if (!Number.isSafeInteger(retentionDays) || retentionDays < 1) {
       throw new TypeError("The audit retention must be a whole number of days of at least 1.");
     }
     let effective = Math.max(retentionDays, minAdminAuditRetentionDays(this.env));
     let cutoff = Date.now() - effective * DAY_MS;
     this.ctx.storage.sql.exec(
-      `DELETE FROM admin_audit WHERE seq IN
-         (SELECT seq FROM admin_audit WHERE at < ? ORDER BY at, seq LIMIT ${PRUNE_BATCH})`,
+      `DELETE FROM ${table} WHERE seq IN
+         (SELECT seq FROM ${table} WHERE at < ? ORDER BY at, seq LIMIT ${PRUNE_BATCH})`,
       cutoff);
     return cutoff;
   }
+}
+
+function auditCursor(cursor: string): number {
+  let before = /^[0-9]+$/.test(cursor) ? Number(cursor) : NaN;
+  if (!Number.isSafeInteger(before)) throw new TypeError("Invalid cursor.");
+  return before;
 }
 
 function recordFromRow(row: AuditRow): AdminAuditRecord {

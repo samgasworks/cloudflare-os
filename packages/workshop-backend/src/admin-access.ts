@@ -302,6 +302,11 @@ export function assertAdminViewLive(terms: AdminViewTerms, adminId: string, env:
   if (now >= terms.expiresAt.getTime()) {
     throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.viewExpired);
   }
+  assertDeploymentAdmin(env, adminId);
+}
+
+/** Recheck admin status in the environment serving a call that reads users' data. */
+export function assertDeploymentAdmin(env: Cloudflare.Env, adminId: string): void {
   if (!isDeploymentAdmin(env, adminId)) {
     throw createAdminAccessError(ADMIN_ACCESS_ERROR_CODES.notAdmin);
   }

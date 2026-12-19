@@ -374,6 +374,57 @@ describe("AdminAuditDurableObject.list", () => {
   });
 });
 
+describe("workspace open audit", () => {
+  const admin = "deployment-admin@example.test"; // ADMINS in vitest.config.ts
+
+  it("pages tied timestamps without gaps, stores only acquisition fields, and leaves admin stats alone",
+      async () => {
+    let log = auditLog();
+    let legacy = setting();
+    await log.append(legacy, RETENTION);
+    let at = new Date();
+    let records = ["ada", "linus", "grace"].map(actor => ({
+      event: "workspace.opened" as const, at, actor, workspaceId: "w1",
+    }));
+    for (let record of records) {
+      // The store projects fixed columns; extra object properties never become persisted data.
+      let input = { ...record, workspaceTitle: "private", shareKey: "secret", args: ["private"] };
+      await log.appendWorkspaceOpen(input);
+    }
+
+    let first = await log.listWorkspaceOpen(admin, { limit: 2 }, RETENTION);
+    expect(first.records).toEqual([records[2], records[1]]);
+    expect(first.nextCursor).toEqual(expect.any(String));
+    expect(await log.listWorkspaceOpen(admin, { limit: 2, cursor: first.nextCursor }, RETENTION))
+        .toEqual({ records: [records[0]] });
+    await expectRejection(log.listWorkspaceOpen(admin, { limit: 2, cursor: "next" }, RETENTION),
+        "Invalid cursor.");
+    await expectRejection(log.listWorkspaceOpen("former@example.test", { limit: 2 }, RETENTION),
+        "Only a deployment admin");
+
+    let rows = await sql(log, "SELECT * FROM workspace_open_audit ORDER BY seq");
+    expect(rows).toEqual(records.map(({ actor, workspaceId }, i) => ({
+      seq: i + 1, at: at.getTime(), actor, workspace_id: workspaceId,
+    })));
+    expect(await log.list({ limit: 10 }, RETENTION)).toEqual({ records: [legacy] });
+    expect((await log.stats({ days: 7 }, RETENTION)).totalEvents).toBe(1);
+  });
+
+  it("prunes on listing with committed retention, never below the deployment floor", async () => {
+    let log = auditLog();
+    let expiredAtFloor = { at: daysAgo(RETENTION + 10), actor: "ada", workspaceId: "old" };
+    let insideFloor = { at: daysAgo(RETENTION - 10), actor: "ada", workspaceId: "recent" };
+    for (let record of [expiredAtFloor, insideFloor]) await log.appendWorkspaceOpen(record);
+
+    expect((await log.listWorkspaceOpen(admin, { limit: 10 }, RETENTION + 20)).records
+        .map(record => record.workspaceId)).toEqual(["recent", "old"]);
+    expect((await log.listWorkspaceOpen(admin, { limit: 10 }, 1)).records
+        .map(record => record.workspaceId)).toEqual(["recent"]);
+    expect(await sql(log, "SELECT workspace_id FROM workspace_open_audit ORDER BY seq"))
+        .toEqual([{ workspace_id: "recent" }]);
+  });
+});
+
 describe("AdminAuditDurableObject retention", () => {
   it("hides and deletes records older than the retention", async () => {
     let log = auditLog();

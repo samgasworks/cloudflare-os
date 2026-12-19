@@ -100,11 +100,12 @@ them:
 - Admin operations are exposed as an `AdminApi` capability obtained via
   `AuthenticatedApi.getAdminApi()` (returns null for non-admins). The admin check
   (`isDeploymentAdmin()` in `src/auth/config.ts`) runs once when the capability is minted, so the
-  individual methods don't re-check, except for the feedback report methods, which re-check
-  `isDeploymentAdmin()` on every call, and for inspection: `inspectWorkspace()`, `inspectUser()`,
-  the `openForAdmin()` of the Overseer and of the user object, and every `AdminWorkspaceView` and
-  `AdminUserView` call re-check `isDeploymentAdmin()` and the view's expiry, and record each call
-  before anything it read leaves the server (`src/admin-view.ts`).
+  individual methods generally don't re-check. The feedback report methods re-check
+  `isDeploymentAdmin()` on every call. The inspection entry points (`inspectWorkspace()`,
+  `inspectUser()`, and `openForAdmin()` on the Overseer and the user object) also re-check;
+  view calls check both admin status and the view's expiry and record each call before anything
+  it read leaves the server (`src/admin-view.ts`). Workspace-open audit listings re-check
+  `isDeploymentAdmin()` in the admin API and in the audit object before listing or pruning records.
 - The admin connection (`src/admin-gatekeeper.ts`) wraps each read of `AdminBinding` and the two
   views by hand, so a method added to them needs its wrapper and observation there; its write and
   feedback report writes are actions (`src/admin-gatekeeper-actions.ts`), and its watcher of
