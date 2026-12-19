@@ -22,6 +22,7 @@ import type {
   AdminSettingRecord,
   AdminUserAccessRecord,
   AdminWriteRecord,
+  WorkspaceOpenAuditPage,
 } from '@gadgets/workshop-shared/api'
 import { formatFullTimestamp } from '../../utils/formatTimestamp'
 import type { AuditFilter } from './auditFilter'
@@ -196,6 +197,7 @@ const fakeAdmin = () => ({
   approveContentAccess: vi.fn<AdminApi['approveContentAccess']>(
     async (id) => contentRequest({ id, state: 'approved', grantId: 'grant-1' })),
   denyContentAccess: vi.fn<AdminApi['denyContentAccess']>(async () => {}),
+  listWorkspaceOpenAudit: vi.fn<AdminApi['listWorkspaceOpenAudit']>(async () => ({ records: [] })),
   setAdminWorkspaceAccess: vi.fn<AdminApi['setAdminWorkspaceAccess']>(async () => {}),
   setAdminAuditRetentionDays: vi.fn<AdminApi['setAdminAuditRetentionDays']>(async () => {}),
 })
@@ -378,6 +380,66 @@ describe('AdminAuditPanel', () => {
   // The log's <col> widths: toggle, Time, Admin, Action (none: it takes what is left), Kind,
   // Target user.
   const widths = () => [...card('Activity log').querySelectorAll('col')].map((col) => col.style.width)
+
+  describe('workspace opens', () => {
+    it('keeps ordinary opens separate from filtered admin activity and pages through them independently', async () => {
+      const admin = fakeAdmin()
+      const first = { event: 'workspace.opened', at: USER_AT, actor: 'member', workspaceId: 'ws-open-new' } as const
+      const older = { ...first, at: ACCESS_AT, workspaceId: 'ws-open-old' }
+      admin.listWorkspaceOpenAudit.mockImplementation(async (query) =>
+        query?.cursor === 'older-opens'
+          ? { records: [older] }
+          : { records: [first], nextCursor: 'older-opens' })
+      await render(settingsWith(), admin, { admin: 'second-admin' })
+
+      const section = card('Workspace opens').closest('section')!
+      const cells = () => [...section.querySelectorAll('tbody td')].map((cell) => cell.textContent)
+
+      expect(cells()).toEqual([formatFullTimestamp(USER_AT), 'member', 'ws-open-new'])
+      expect(section.querySelector('time')?.getAttribute('datetime')).toBe(USER_AT.toISOString())
+      expect(card('Activity log').textContent).not.toContain('ws-open-new')
+
+      await click(within(section, 'Older'))
+      expect(cells()).toEqual([formatFullTimestamp(ACCESS_AT), 'member', 'ws-open-old'])
+      expect(section.querySelector('nav')?.textContent).toContain('Page 2')
+
+      const refresh = deferred<WorkspaceOpenAuditPage>()
+      admin.listWorkspaceOpenAudit.mockReturnValueOnce(refresh.promise)
+      await click(within(section, 'Refresh workspace opens'))
+      expect(cells()).toContain('ws-open-old')
+      expect(section.querySelector('[aria-busy="true"] table')).not.toBeNull()
+      await act(async () => { refresh.resolve({ records: [older] }) })
+
+      await click(within(section, 'Newer'))
+      expect(cells()).toContain('ws-open-new')
+      expect(admin.listWorkspaceOpenAudit.mock.calls).toEqual([
+        [{ cursor: undefined, limit: 50 }],
+        [{ cursor: 'older-opens', limit: 50 }],
+        [{ cursor: 'older-opens', limit: 50 }],
+        [{ cursor: undefined, limit: 50 }],
+      ])
+      expect(admin.listAdminAudit).toHaveBeenCalledExactlyOnceWith(pageQuery({ admin: 'second-admin' }))
+    })
+
+    it('distinguishes an unavailable log from an empty log after refreshing', async () => {
+      const admin = fakeAdmin()
+      const first = deferred<WorkspaceOpenAuditPage>()
+      admin.listWorkspaceOpenAudit.mockReturnValueOnce(first.promise)
+      await render(settingsWith(), admin)
+
+      const section = card('Workspace opens').closest('section')!
+      expect(section.querySelector('[role="status"]')?.textContent).toContain('Loading workspace opens')
+      expect(section.textContent).not.toContain('No workspace opens')
+
+      await act(async () => { first.reject(new Error('Unavailable')) })
+      expect(section.querySelector('[role="alert"]')?.textContent).toContain('Couldn’t load workspace opens')
+      expect(section.textContent).not.toContain('No workspace opens')
+
+      await click(within(section, 'Refresh workspace opens'))
+      expect(section.querySelector('[role="alert"]')).toBeNull()
+      expect(section.textContent).toContain('No workspace opens are recorded yet.')
+    })
+  })
 
   describe('the summary', () => {
     it('loads the last week’s counts', async () => {

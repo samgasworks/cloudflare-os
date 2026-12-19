@@ -61,7 +61,8 @@ content access, grant and feedback report methods, which check on every call (se
   lifetime, under the deployment's one level.
 - **Grants**: `endWorkspaceGrant(workspaceId, grantId, reason)` ends a grant a super admin
   approved (see [Grants](#grants)). It answers whatever the level and while writes are off.
-- **The audit log**: `listAdminAudit()` and `getAdminAuditStats()`.
+- **The audit logs**: `listAdminAudit()` and `getAdminAuditStats()` for admin actions;
+  `listWorkspaceOpenAudit()` for ordinary workspace opens.
 - **Feedback reports**: the listing, a report with its thread, an entry, the status, a claim and a
   release of a report (`claimFeedbackReport()`, `releaseFeedbackReport()`), the links and an image's
   bytes, with `whoami()`, which names the caller as a report names its assignee. None of these
@@ -1480,6 +1481,22 @@ grant or end reason it carries, and a pending request's record Approve and Deny 
 Its access setting offers Off, Metadata and Content, says what Metadata withholds of a workspace and
 of a user's account and that Content is read only under a live grant, and, where the deployment's
 cap is below it, that only `ADMIN_WORKSPACE_ACCESS_MAX` can allow Content.
+
+### Workspace opens
+
+The **Workspace opens** section of the Audit tab is separate from the admin inspection log.
+A successful ordinary `AuthenticatedApi.openWorkspace()` call, whether by workspace ID or URL
+ID, records `workspace.opened` with the server timestamp, authenticated actor's canonical ID,
+and workspace ID. That means the user acquired a workspace capability, not that a page or
+gadget rendered. Reconnects or another successful open call by the same user can produce
+another row. Failed opens, internal workspace creation opens, single-gadget opens, and admin
+inspections do not add rows to this log.
+
+The record is written before the capability is returned. If it cannot be written, the open
+fails. Only deployment admins can list these records, through `AdminApi.listWorkspaceOpenAudit()`
+or the Audit tab. The built-in Admin agent connection does not expose this log. Listing hides and
+prunes expired opens using the committed admin audit retention period. The log does not keep
+share keys, URLs, titles, or workspace contents.
 
 ## Error codes
 
