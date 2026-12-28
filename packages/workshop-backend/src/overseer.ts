@@ -19851,10 +19851,11 @@ function makeHookFiringCallback(impl: OverseerImpl, hookId: number): NativeRpcSt
   return new NativeRpcStub(new Proxy((() => {}) as unknown as RpcTarget, {
     // Both traps are async so a refusal is a rejection of that call, not a synchronous throw
     // escaping into the RPC machinery that invokes the function (workerd reports that as
-    // uncaught, too).
+    // uncaught, too). Await delivery before releasing this call's restored stub so it can
+    // drop its live RPC session without interrupting delivery.
     async apply(_target, _thisArg, args: unknown[]) {
-      let record = requireLiveHook(impl, hookId);
-      return Reflect.apply(record.callback as any, undefined, args);
+      using callback = requireLiveHook(impl, hookId).callback;
+      return await Reflect.apply(callback as any, undefined, args);
     },
     get(_target, prop) {
       // All wildcard properties of a stub appear as functions, so `then` must come back
@@ -19862,8 +19863,8 @@ function makeHookFiringCallback(impl: OverseerImpl, hookId: number): NativeRpcSt
       // dispositions as getGadgetFacet's proxy over the gadget facet.
       if (typeof prop === "symbol" || prop === "then") return undefined;
       return async (...args: unknown[]) => {
-        let record = requireLiveHook(impl, hookId);
-        return Reflect.apply((record.callback as any)[prop], record.callback, args);
+        using callback = requireLiveHook(impl, hookId).callback;
+        return await Reflect.apply((callback as any)[prop], callback, args);
       };
     },
     getPrototypeOf() {

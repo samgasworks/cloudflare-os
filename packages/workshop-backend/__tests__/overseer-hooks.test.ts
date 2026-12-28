@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { RpcStub, RpcTarget } from "cloudflare:workers";
 import { serializeAdminConfig } from "../src/admin-config.js";
 import { DEFAULT_ADMIN_CONFIG } from "../src/storage-schema/admin-settings-storage.js";
 import { OverseerDurableObject } from "../src/overseer.js";
@@ -13,6 +14,7 @@ function makeOverseer(
         { enabled: true, vendorId: "email" },
     legacyVendorId?: string,
     creationSpec?: object,
+    readCallback?: () => object,
 ): OverseerDurableObject {
   let overseer = Object.create(OverseerDurableObject.prototype) as OverseerDurableObject;
   Object.assign(overseer, {
@@ -24,7 +26,23 @@ function makeOverseer(
       settleMoves: async () => {},
       sessionWatchers: new SessionWatchers(),
       storage: {
-        boundHooks: { get: () => hook && ({ ...hook, gatekeeperId: 1 }) },
+        boundHooks: {
+          get: () => {
+            if (!hook) return null;
+            let callback = hook.callback;
+            if (readCallback) {
+              callback = readCallback();
+            } else if (typeof callback === "function") {
+              let deliver = callback;
+              callback = Object.assign(
+                  (...args: unknown[]) => Reflect.apply(deliver, undefined, args),
+                  { [Symbol.dispose]() {} });
+            } else if (callback) {
+              callback = { ...callback, [Symbol.dispose]() {} };
+            }
+            return { ...hook, gatekeeperId: 1, callback };
+          },
+        },
         gatekeepers: {
           get: () => creationSpec ? { creationSpec } : legacyVendorId && {
             creationSpec: {
@@ -148,6 +166,91 @@ describe("OverseerDurableObject.startHook", () => {
     expect(rejected).toBe(true);
     expect(String(caught)).toMatch(pattern);
   }
+
+  it.each([
+    ["named", "fulfills"],
+    ["named", "rejects"],
+    ["direct", "fulfills"],
+    ["direct", "rejects"],
+  ])("holds a fresh callback through each %s delivery that %s", async (dispatch, outcome) => {
+    let nextId = 0;
+    let disposedIds: number[] = [];
+    let entered: PromiseWithResolvers<{ id: number; correctReceiver: boolean }>;
+    let delivery: PromiseWithResolvers<string>;
+    let overseer = makeOverseer(
+        async () => serializeAdminConfig(DEFAULT_ADMIN_CONFIG), undefined, undefined, undefined,
+        () => {
+          let id = ++nextId;
+          async function deliver(this: unknown, payload: string) {
+            entered.resolve({ id, correctReceiver: this === (dispatch === "named" ? handle : undefined) });
+            return `${await delivery.promise}:${payload}`;
+          }
+          let disposer = { [Symbol.dispose]() { disposedIds.push(id); } };
+          let handle = dispatch === "named" ? { deliver, ...disposer } : Object.assign(deliver, disposer);
+          return handle;
+        });
+
+    // The firing proxy supports both dispatch shapes even though its wire type is RpcTarget.
+    using callback = (await overseer.startHook(1)).callback as unknown as Disposable & {
+      (payload: string): Promise<string>;
+      deliver(payload: string): Promise<string>;
+    };
+    let previousId: number | undefined;
+    for (let payload of ["first", "second"]) {
+      entered = Promise.withResolvers();
+      delivery = Promise.withResolvers();
+      let call = dispatch === "named" ? callback.deliver(payload) : callback(payload);
+      let { id, correctReceiver } = await entered.promise;
+      try {
+        expect(id).not.toBe(previousId);
+        expect(correctReceiver).toBe(true);
+        expect(disposedIds).not.toContain(id);
+      } finally {
+        if (outcome === "rejects") {
+          delivery.reject(new Error(`delivery rejected: ${payload}`));
+          await expectRejection(call, new RegExp(`delivery rejected: ${payload}`));
+        } else {
+          delivery.resolve("delivered");
+          expect(await call).toBe(`delivered:${payload}`);
+        }
+      }
+      // Storage also restores handles for metadata lookups. Count only the one that delivered.
+      expect(disposedIds.filter(disposedId => disposedId === id)).toHaveLength(1);
+      previousId = id;
+    }
+  });
+
+  it("keeps a returned RPC capability usable after releasing the restored callback", async () => {
+    class Child extends RpcTarget {
+      ping() { return "pong"; }
+    }
+    class Callback extends RpcTarget {
+      deliver() { return new Child(); }
+    }
+    let disposed = false;
+    let overseer = makeOverseer(
+        async () => serializeAdminConfig(DEFAULT_ADMIN_CONFIG), undefined, undefined, undefined,
+        () => {
+          let stub: RpcStub<Callback> | undefined;
+          return {
+            deliver: () => (stub ??= new RpcStub(new Callback())).deliver(),
+            [Symbol.dispose]() {
+              if (stub) {
+                stub[Symbol.dispose]();
+                disposed = true;
+              }
+            },
+          };
+        });
+
+    // The firing's wire type erases the test target's deliver method.
+    using callback = (await overseer.startHook(1)).callback as unknown as Disposable & {
+      deliver(): Promise<RpcStub<Child>>;
+    };
+    using child = await callback.deliver();
+    expect(disposed).toBe(true);
+    expect(await child.ping()).toBe("pong");
+  });
 
   // The capabilities startHook returns are held outside this DO (in other DOs, across resets), so
   // disable/delete can't rely on their disposal: each one revalidates the hook record per call
