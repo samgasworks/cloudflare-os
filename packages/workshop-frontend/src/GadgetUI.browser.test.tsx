@@ -127,6 +127,58 @@ it('forwards Escape pressed in the frame to the page', async () => {
   await expect.poll(() => escapes).toBe(1)
 })
 
+it('releases the old gadget and its exported handles when a hidden reload removes the frame', async () => {
+  const logs: string[] = []
+  let gadgetDisposals = 0
+  let leaseDisposals = 0
+
+  class FrameLease extends RpcTarget {
+    read() {
+      return 'frame lease is live'
+    }
+
+    [Symbol.dispose]() {
+      leaseDisposals++
+    }
+  }
+
+  class GadgetWithLease extends RpcTarget {
+    openLease() {
+      return new FrameLease()
+    }
+
+    [Symbol.dispose]() {
+      gadgetDisposals++
+    }
+  }
+
+  const gadget = {
+    getUiBundle: async () => ({
+      jsCode: `gadget.openLease().then(async lease => {
+        globalThis.frameLease = lease;
+        console.log(await lease.read());
+      });`,
+    }),
+    connectToGadget: async () => new RpcStub(new GadgetWithLease()),
+  } as unknown as RpcStub<GadgetClient>
+
+  const show = (reloadTrigger: number, isVisible = true) => act(async () => {
+    root.render(<GadgetUI gadget={gadget} height="100px" reloadTrigger={reloadTrigger}
+      isVisible={isVisible} onConsoleLog={log => logs.push(log.message.join(' '))} />)
+  })
+
+  await show(0)
+  await expect.poll(() => logs).toEqual(['frame lease is live'])
+
+  await show(1, false)
+  expect(container.querySelector('iframe')).toBeNull()
+  await expect.poll(() => [gadgetDisposals, leaseDisposals]).toEqual([1, 1])
+
+  await show(1)
+  await expect.poll(() => logs).toEqual(['frame lease is live', 'frame lease is live'])
+  expect([gadgetDisposals, leaseDisposals]).toEqual([1, 1])
+})
+
 // ─── focus ────────────────────────────────────────────────────────────────────
 
 // Drives one frame's UI from the test. The UI hands one to the gadget's server as it starts.

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { Text, Loader, Banner } from '@cloudflare/kumo'
 import { Sparkle } from '@phosphor-icons/react'
 import { RpcStub, RpcTarget, newMessagePortRpcSession } from 'capnweb'
@@ -411,14 +411,14 @@ function GadgetUISession({ gadget, height, reloadTrigger, refreshSignal, isVisib
   }
 
   // The frame is gone, or about to be: drop what it told us.
-  const endFrameFocus = () => {
+  const endFrameFocus = useCallback(() => {
     const frame = frameFocusRef.current
     if (!frame) return
     frameFocusRef.current = null
     ++focusEpochRef.current
     frame.navigate?.[Symbol.dispose]()
     focusRef.current?.onFocusReset?.()
-  }
+  }, [])
 
   // Sends the frame to `anchor` once its earlier navigate calls have settled, since a slow one
   // finishing last would undo it, and only if no newer target has come meanwhile.
@@ -541,19 +541,36 @@ function GadgetUISession({ gadget, height, reloadTrigger, refreshSignal, isVisib
     })
   }
 
-  const resetConnection = (reason: unknown) => {
+  const resetConnection = useCallback((reason: unknown) => {
     endFrameFocus()
     ++connectionGenerationRef.current
     handshakePendingRef.current = null
     pendingGadgetStubRef.current?.reject(reason)
     pendingGadgetStubRef.current = null
-    gadgetStubRef.current?.[Symbol.dispose]?.()
+
+    const gadgetStub = gadgetStubRef.current
+    const session = rpcSessionRef.current
+    const abort = rpcSessionAbortRef.current
     gadgetStubRef.current = null
-    rpcSessionRef.current?.[Symbol.dispose]?.()
     rpcSessionRef.current = null
-    rpcSessionAbortRef.current?.abort(reason)
     rpcSessionAbortRef.current = null
-  }
+    abort?.abort(reason)
+    session?.[Symbol.dispose]?.()
+    gadgetStub?.[Symbol.dispose]?.()
+  }, [endFrameFocus])
+
+  // A different srcDoc replaces the document even when React keeps the iframe element.
+  const attachIframe = useMemo(() => {
+    if (!sandboxedHtml) return undefined
+    return (frame: HTMLIFrameElement | null) => {
+      if (!frame) return
+      iframeRef.current = frame
+      return () => {
+        iframeRef.current = null
+        resetConnection(new Error('Gadget iframe was replaced.'))
+      }
+    }
+  }, [sandboxedHtml, resetConnection])
 
   const reloadIframe = (reason: unknown) => {
     resetConnection(reason)
@@ -607,9 +624,6 @@ function GadgetUISession({ gadget, height, reloadTrigger, refreshSignal, isVisib
   useEffect(() => {
     // Only react if reloadTrigger has actually changed from the previous value
     if (reloadTrigger !== undefined && reloadTrigger !== prevReloadTriggerRef.current && reloadTrigger > 0) {
-      // The frame is replaced (or dropped, if hidden) now, though its session closes only once the
-      // next frame connects.
-      endFrameFocus()
       // Mark as invalidated but don't reload unless visible
       setIsInvalidated(true)
       // After a failed load the view is still invalidated, so the flag alone wouldn't reload it.
@@ -729,7 +743,6 @@ function GadgetUISession({ gadget, height, reloadTrigger, refreshSignal, isVisib
       if (event.data === 'handshake' && event.ports && event.ports[0]) {
         const port = event.ports[0]
         const client = gadgetRef.current
-        let gadgetStub: any = null
         resetConnection(new Error('Gadget iframe reloaded.'))
         const generation = connectionGenerationRef.current
         handshakePendingRef.current = generation
@@ -738,7 +751,7 @@ function GadgetUISession({ gadget, height, reloadTrigger, refreshSignal, isVisib
           event.source === iframeRef.current?.contentWindow
         try {
           // Open the RPC connection to the gadget's server side
-          gadgetStub = await client.connectToGadget(chatId)
+          const gadgetStub = await client.connectToGadget(chatId)
           if (!isCurrent()) {
             gadgetStub[Symbol.dispose]?.()
             port.close()
@@ -760,14 +773,17 @@ function GadgetUISession({ gadget, height, reloadTrigger, refreshSignal, isVisib
           const frame: FrameFocus = { navigate: null, navigating: Promise.resolve(), targets: 0, running: false, waiting: false }
           frameFocusRef.current = frame
           const sessionAbort = new AbortController()
-          rpcSessionRef.current = newMessagePortRpcSession(
+          const session = newMessagePortRpcSession(
               port, new GadgetFrameRoot(forwardingTarget, createHost(frame, sessionAbort.signal), frameEvents))
-          rpcSessionRef.current.onRpcBroken((reason: unknown) => sessionAbort.abort(reason))
+          rpcSessionRef.current = session
           rpcSessionAbortRef.current = sessionAbort
+          session.onRpcBroken((reason: unknown) => {
+            if (rpcSessionRef.current === session) resetConnection(reason)
+          })
         } catch (caught) {
-          gadgetStub?.[Symbol.dispose]?.()
           port.close()
           if (!isCurrent()) return
+          resetConnection(caught)
           console.error('Failed to establish RPC connection:', caught)
           setError({ message: 'Failed to connect gadget to server', stub: client })
         } finally {
@@ -780,17 +796,10 @@ function GadgetUISession({ gadget, height, reloadTrigger, refreshSignal, isVisib
     return () => {
       cancelled = true
       window.removeEventListener('message', handleMessage)
-      resetConnection(new Error('Gadget RPC session was closed.'))
     }
   }, [])
 
-  // A new key or document replaces the frame, whose session lingers until the next handshake (or
-  // never comes, with no UI to show); its host requests mustn't outlive the frame.
   const frameKey = `${reloadTrigger}:${iframeGeneration}`
-  useEffect(() => () => {
-    rpcSessionAbortRef.current?.abort(new Error('Gadget iframe was replaced.'))
-    rpcSessionAbortRef.current = null
-  }, [frameKey, sandboxedHtml])
 
   useEffect(() => {
     // The frame's origin is opaque, so no narrower target exists; the message carries no data.
@@ -893,7 +902,7 @@ function GadgetUISession({ gadget, height, reloadTrigger, refreshSignal, isVisib
     <div style={{ height, width: '100%' }}>
       <iframe
         key={frameKey}
-        ref={iframeRef}
+        ref={attachIframe}
         srcDoc={sandboxedHtml}
         style={{
           display: 'block',

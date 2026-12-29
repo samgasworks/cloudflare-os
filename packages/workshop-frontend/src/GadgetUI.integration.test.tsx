@@ -800,8 +800,10 @@ describe('GadgetUI host', () => {
 
   // Renders the gadget and connects to it as the frame's runtime does, returning the host.
   async function renderHost(
-      onOpenAgentChat?: (chatToken: string, signal: AbortSignal) => Promise<void>) {
-    const gadget = fakeGadget('value', 'document.body.textContent = "ui"')
+      onOpenAgentChat?: (chatToken: string, signal: AbortSignal) => Promise<void>,
+      onDispose?: () => void) {
+    const gadget = fakeGadget('value', 'document.body.textContent = "ui"',
+      vi.fn(async () => new RpcStub(new TestGadgetTarget('value', onDispose)) as unknown as RpcStub<TestGadget>))
     await act(async () => {
       root.render(<GadgetUI gadget={gadget.stub} height="100px"
         onOpenAgentChat={onOpenAgentChat} />)
@@ -852,18 +854,20 @@ describe('GadgetUI host', () => {
     root = createRoot(container)
   })
 
-  it('aborts a request still in progress once the frame disposes its session', async () => {
+  it('aborts host requests and releases the gadget when the frame disposes its session', async () => {
     let signal!: AbortSignal
     const opened = deferred<void>()
+    const disposeGadget = vi.fn()
     const host = await renderHost(async (_chatToken, requestSignal) => {
       signal = requestSignal
       await opened.promise
-    })
+    }, disposeGadget)
     void host.openAgentChat('tok-a').catch(() => {})
     await vi.waitFor(() => expect(signal).toBeDefined())
 
     childSessions.pop()![Symbol.dispose]()
     await vi.waitFor(() => expect(signal.aborted).toBe(true))
+    expect(disposeGadget).toHaveBeenCalledOnce()
     opened.resolve()
   })
 
